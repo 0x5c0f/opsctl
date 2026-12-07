@@ -853,6 +853,7 @@ dependencies = [
 name = "opsctl-net"
 version = "0.3.0-rc.3"
 dependencies = [
+ "libc",
  "opsctl-core",
  "serde",
  "serde_json",

@@ -3,20 +3,48 @@
 //! 原理：发送逐跳递增 TTL 的 ICMP Echo Request，TTL 耗尽时中间路由器会回
 //! ICMP Time Exceeded（type 11），到达目标后收到 Echo Reply（type 0）即止。
 //! IPv6 暂不支持，预留给后续版本（ICMPv6 + IPV6_UNICAST_HOPS）。
+//!
+//! 参考 mtr 的体验：每一跳发送多次探测（而不是单次），统计丢包率和
+//! 最好/平均/最差延迟，并对每跳地址做反向 DNS 解析，方便不熟悉网络细节
+//! 的用户也能看懂结果（单次探测偶尔丢包/抖动很正常，多次探测的统计才
+//! 能反映真实链路状况）。
 
 use crate::error::NetError;
+use crate::resolve::reverse_dns_ipv4;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
+/// 每跳默认探测次数，与 mtr/traceroute 的常见默认值一致。
+pub const DEFAULT_PROBES_PER_HOP: u32 = 3;
+/// 反向 DNS 解析的超时上限：不能让一跳的 PTR 查询拖慢整个追踪。
+const REVERSE_DNS_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// 单跳的汇总结果：多次探测的统计，而不是单次探测的瞬时值。
 #[derive(Debug, Clone)]
 pub struct TraceHop {
     pub ttl: u8,
-    /// 该跳响应的源地址；超时无响应时为 None。
+    /// 该跳响应的源地址；全部探测都超时时为 None（这一跳完全不可见）。
     pub addr: Option<IpAddr>,
-    pub rtt: Option<Duration>,
+    /// 反向解析出的主机名；没有 PTR 记录或解析超时时为 None。
+    pub hostname: Option<String>,
+    pub sent: u32,
+    pub received: u32,
+    /// 最好/平均/最差延迟，只统计收到响应的探测。
+    pub best: Option<Duration>,
+    pub avg: Option<Duration>,
+    pub worst: Option<Duration>,
     /// 是否为目标主机本身（Echo Reply），用于调用方判断是否提前结束。
     pub reached_target: bool,
+}
+
+impl TraceHop {
+    pub fn loss_pct(&self) -> f64 {
+        if self.sent == 0 {
+            return 0.0;
+        }
+        (1.0 - self.received as f64 / self.sent as f64) * 100.0
+    }
 }
 
 enum ProbeOutcome {
@@ -24,19 +52,22 @@ enum ProbeOutcome {
     EchoReply,
 }
 
-/// 执行一次 IPv4 traceroute。`on_hop` 在每一跳完成后被调用用于实时输出。
-/// 达到 `max_hops` 或收到目标的 Echo Reply 后停止。
+/// 执行一次 IPv4 traceroute。每一跳发送 `probes_per_hop` 次探测后汇总成
+/// 一个 `TraceHop`，再调用 `on_hop`（因此是逐跳实时输出，不是等全部跳数
+/// 跑完才出结果）。达到 `max_hops` 或目标回复 Echo Reply 后停止。
 pub fn run<F>(
     target: Ipv4Addr,
     max_hops: u8,
+    probes_per_hop: u32,
     timeout: Duration,
     mut on_hop: F,
 ) -> Result<Vec<TraceHop>, NetError>
 where
     F: FnMut(&TraceHop),
 {
+    let probes_per_hop = probes_per_hop.max(1);
     let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)).map_err(|e| {
-        if e.raw_os_error() == Some(libc_eperm()) {
+        if e.raw_os_error() == Some(libc::EPERM) {
             NetError::Permission("创建 raw socket 需要 root 权限，请使用 sudo 运行".into())
         } else {
             NetError::Io(e)
@@ -48,66 +79,83 @@ where
     let dest = SockAddr::from(SocketAddr::V4(SocketAddrV4::new(target, 0)));
 
     let mut hops = Vec::new();
+    let mut seq: u16 = 0;
 
     for ttl in 1..=max_hops {
         socket.set_ttl_v4(ttl as u32)?;
 
-        let packet = build_echo_request(pid, ttl as u16);
-        let start = Instant::now();
-        socket.send_to(&packet, &dest).map_err(NetError::Io)?;
+        let mut addr: Option<IpAddr> = None;
+        let mut rtts: Vec<Duration> = Vec::new();
+        let mut reached_target = false;
 
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 512];
-        let hop = match socket.recv_from(&mut buf) {
-            Ok((n, from)) => {
-                let elapsed = start.elapsed();
-                // SAFETY: recv_from 保证前 n 个元素已被内核写入初始化。
-                let data: Vec<u8> = buf[..n]
-                    .iter()
-                    .map(|b| unsafe { b.assume_init() })
-                    .collect();
-                let from_addr = from.as_socket().map(|s| s.ip());
+        for _ in 0..probes_per_hop {
+            seq = seq.wrapping_add(1);
+            let packet = build_echo_request(pid, seq);
+            let start = Instant::now();
+            socket.send_to(&packet, &dest).map_err(NetError::Io)?;
 
-                match parse_icmp_response(&data, pid, ttl as u16) {
-                    Some(ProbeOutcome::TimeExceeded) => TraceHop {
-                        ttl,
-                        addr: from_addr,
-                        rtt: Some(elapsed),
-                        reached_target: false,
-                    },
-                    Some(ProbeOutcome::EchoReply) => TraceHop {
-                        ttl,
-                        addr: from_addr,
-                        rtt: Some(elapsed),
-                        reached_target: true,
-                    },
-                    // 收到了包但不是我们这次探测的响应（可能是其他探测的延迟回包），
-                    // 按超时处理，不计入本跳结果，避免误报。
-                    None => TraceHop {
-                        ttl,
-                        addr: None,
-                        rtt: None,
-                        reached_target: false,
-                    },
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 512];
+            match socket.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let elapsed = start.elapsed();
+                    // SAFETY: recv_from 保证前 n 个元素已被内核写入初始化。
+                    let data: Vec<u8> = buf[..n]
+                        .iter()
+                        .map(|b| unsafe { b.assume_init() })
+                        .collect();
+                    let from_addr = from.as_socket().map(|s| s.ip());
+
+                    match parse_icmp_response(&data, pid, seq) {
+                        Some(ProbeOutcome::TimeExceeded) => {
+                            addr = addr.or(from_addr);
+                            rtts.push(elapsed);
+                        }
+                        Some(ProbeOutcome::EchoReply) => {
+                            addr = addr.or(from_addr);
+                            rtts.push(elapsed);
+                            reached_target = true;
+                        }
+                        // 收到了包但不匹配本次探测的 id/seq（可能是其他探测的
+                        // 延迟回包），按本次探测超时处理，不计入统计。
+                        None => {}
+                    }
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(e) => return Err(NetError::Io(e)),
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                TraceHop {
-                    ttl,
-                    addr: None,
-                    rtt: None,
-                    reached_target: false,
-                }
-            }
-            Err(e) => return Err(NetError::Io(e)),
+        }
+
+        let hostname = match addr {
+            Some(IpAddr::V4(v4)) => reverse_dns_ipv4(v4, REVERSE_DNS_TIMEOUT),
+            _ => None,
         };
 
-        let reached = hop.reached_target;
+        let best = rtts.iter().min().copied();
+        let worst = rtts.iter().max().copied();
+        let avg = if rtts.is_empty() {
+            None
+        } else {
+            Some(rtts.iter().sum::<Duration>() / rtts.len() as u32)
+        };
+
+        let hop = TraceHop {
+            ttl,
+            addr,
+            hostname,
+            sent: probes_per_hop,
+            received: rtts.len() as u32,
+            best,
+            avg,
+            worst,
+            reached_target,
+        };
+
         on_hop(&hop);
+        let reached = hop.reached_target;
         hops.push(hop);
 
         if reached {
@@ -116,16 +164,6 @@ where
     }
 
     Ok(hops)
-}
-
-#[cfg(target_os = "linux")]
-fn libc_eperm() -> i32 {
-    1 // EPERM，在所有 Linux 架构上值固定
-}
-
-#[cfg(not(target_os = "linux"))]
-fn libc_eperm() -> i32 {
-    1
 }
 
 /// 构造 ICMP Echo Request 报文（8 字节头 + 无额外负载），含校验和。
@@ -275,5 +313,37 @@ mod tests {
     fn rejects_truncated_packet() {
         let data = vec![0x45u8, 0, 0];
         assert!(parse_icmp_response(&data, 1, 1).is_none());
+    }
+
+    #[test]
+    fn loss_pct_computes_percentage_of_dropped_probes() {
+        let hop = TraceHop {
+            ttl: 1,
+            addr: None,
+            hostname: None,
+            sent: 4,
+            received: 3,
+            best: None,
+            avg: None,
+            worst: None,
+            reached_target: false,
+        };
+        assert!((hop.loss_pct() - 25.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn loss_pct_is_zero_when_nothing_sent() {
+        let hop = TraceHop {
+            ttl: 1,
+            addr: None,
+            hostname: None,
+            sent: 0,
+            received: 0,
+            best: None,
+            avg: None,
+            worst: None,
+            reached_target: false,
+        };
+        assert_eq!(hop.loss_pct(), 0.0);
     }
 }

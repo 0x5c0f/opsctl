@@ -74,7 +74,8 @@ pub enum NetSubcommands {
         #[arg(short = 't', long, default_value_t = 3000)]
         timeout_ms: u64,
     },
-    /// 路由追踪（仅 IPv4，需要 root/sudo 权限创建 raw socket）
+    /// 路由追踪（仅 IPv4，需要 root/sudo 权限创建 raw socket）。
+    /// 每一跳默认探测 3 次并统计丢包率和延迟，类似 mtr 的报告模式。
     Traceroute {
         /// 目标主机名或 IP
         #[arg(short = 'H', long)]
@@ -82,12 +83,24 @@ pub enum NetSubcommands {
         /// 最大跳数
         #[arg(short = 'm', long, default_value_t = 30)]
         max_hops: u8,
-        /// 单跳超时（毫秒）
+        /// 每跳探测次数（次数越多统计越准，但耗时也越长）
+        #[arg(short = 'q', long, default_value_t = 3)]
+        probes: u32,
+        /// 单次探测超时（毫秒）
         #[arg(short = 't', long, default_value_t = 1000)]
         timeout_ms: u64,
     },
+    /// 端口操作：单端口检测 / 批量扫描
+    Port {
+        #[command(subcommand)]
+        sub: PortSubcommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PortSubcommands {
     /// 单端口连通性测试
-    PortCheck {
+    Check {
         /// 目标主机名或 IP
         #[arg(short = 'H', long)]
         host: String,
@@ -102,7 +115,7 @@ pub enum NetSubcommands {
         timeout_ms: u64,
     },
     /// 批量端口扫描
-    PortScan {
+    Scan {
         /// 目标主机名或 IP
         #[arg(short = 'H', long)]
         host: String,
@@ -115,6 +128,9 @@ pub enum NetSubcommands {
         /// 扫描内置常用端口表的前 N 个
         #[arg(long)]
         top: Option<usize>,
+        /// 使用 UDP 协议扫描（默认 TCP）
+        #[arg(long)]
+        udp: bool,
         /// 并发线程数
         #[arg(long, default_value_t = 100)]
         threads: usize,

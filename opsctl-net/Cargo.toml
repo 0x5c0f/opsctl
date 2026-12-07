@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 opsctl-core = { path = "../opsctl-core" }
 socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

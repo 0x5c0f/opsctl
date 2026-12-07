@@ -2,9 +2,9 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use opsctl_net::{self, PortSpec, PortState};
+use opsctl_net::{self, PortSpec, PortState, ScanProtocol};
 
-use crate::cli::NetSubcommands;
+use crate::cli::{NetSubcommands, PortSubcommands};
 
 pub fn handle_net(sub: &NetSubcommands, json: bool) -> super::HandlerResult {
     let result = match sub {
@@ -18,19 +18,28 @@ pub fn handle_net(sub: &NetSubcommands, json: bool) -> super::HandlerResult {
         NetSubcommands::Traceroute {
             host,
             max_hops,
+            probes,
             timeout_ms,
-        } => handle_traceroute(host, *max_hops, *timeout_ms, json),
-        NetSubcommands::PortCheck {
+        } => handle_traceroute(host, *max_hops, *probes, *timeout_ms, json),
+        NetSubcommands::Port { sub } => handle_port(sub, json),
+    };
+    result.map_err(|e| opsctl_core::OpsctlError::Other(format!("网络工具操作失败: {e}")))
+}
+
+fn handle_port(sub: &PortSubcommands, json: bool) -> Result<(), opsctl_net::NetError> {
+    match sub {
+        PortSubcommands::Check {
             host,
             port,
             udp,
             timeout_ms,
         } => handle_port_check(host, *port, *udp, *timeout_ms, json),
-        NetSubcommands::PortScan {
+        PortSubcommands::Scan {
             host,
             port,
             range,
             top,
+            udp,
             threads,
             timeout_ms,
             export,
@@ -39,13 +48,13 @@ pub fn handle_net(sub: &NetSubcommands, json: bool) -> super::HandlerResult {
             port: *port,
             range: range.as_deref(),
             top: *top,
+            udp: *udp,
             threads: *threads,
             timeout_ms: *timeout_ms,
             export: export.as_deref(),
             json,
         }),
-    };
-    result.map_err(|e| opsctl_core::OpsctlError::Other(format!("网络工具操作失败: {e}")))
+    }
 }
 
 fn handle_tcp_ping(
@@ -176,6 +185,7 @@ struct PortScanArgs<'a> {
     port: Option<u16>,
     range: Option<&'a str>,
     top: Option<usize>,
+    udp: bool,
     threads: usize,
     timeout_ms: u64,
     export: Option<&'a str>,
@@ -188,6 +198,7 @@ fn handle_port_scan(args: PortScanArgs) -> Result<(), opsctl_net::NetError> {
         port,
         range,
         top,
+        udp,
         threads,
         timeout_ms,
         export,
@@ -197,14 +208,24 @@ fn handle_port_scan(args: PortScanArgs) -> Result<(), opsctl_net::NetError> {
     let spec = parse_port_spec(port, range, top)?;
     let ports = spec.resolve()?;
     let target: IpAddr = opsctl_net::resolve::resolve_ipv4_addr(host)?;
+    let protocol = if udp {
+        ScanProtocol::Udp
+    } else {
+        ScanProtocol::Tcp
+    };
+    let proto_label = if udp { "udp" } else { "tcp" };
 
     if !json {
-        println!("扫描 {host} ({target})，共 {} 个端口", ports.len());
+        println!(
+            "扫描 {host} ({target}) [{proto_label}]，共 {} 个端口",
+            ports.len()
+        );
     }
 
     let total = ports.len();
     let summary = opsctl_net::scan(
         target,
+        protocol,
         ports,
         threads,
         Duration::from_millis(timeout_ms),
@@ -232,10 +253,14 @@ fn handle_port_scan(args: PortScanArgs) -> Result<(), opsctl_net::NetError> {
             "扫描完成: {} 个端口开放 / 共 {} 个",
             summary.open_count, summary.total
         );
-        for r in summary.results.iter().filter(|r| r.state == "open") {
+        for r in summary
+            .results
+            .iter()
+            .filter(|r| r.state == PortState::Open)
+        {
             let service = r.service.unwrap_or("-");
             let banner = r.banner.as_deref().unwrap_or("");
-            println!("  {}/tcp  open  {service}  {banner}", r.port);
+            println!("  {}/{}  open  {service}  {banner}", r.port, r.protocol);
         }
     }
 
@@ -283,6 +308,7 @@ fn parse_port_spec(
 fn handle_traceroute(
     host: &str,
     max_hops: u8,
+    probes: u32,
     timeout_ms: u64,
     json: bool,
 ) -> Result<(), opsctl_net::NetError> {
@@ -297,34 +323,48 @@ fn handle_traceroute(
     };
 
     if !json {
-        println!("traceroute to {host} ({target_v4}), {max_hops} 跳最大, 超时 {timeout_ms}ms");
+        println!("traceroute to {host} ({target_v4}), 最多 {max_hops} 跳, 每跳探测 {probes} 次\n");
+        println!(
+            "{:>3}  {:<40} {:>7} {:>5} {:>8} {:>8} {:>8}",
+            "跳数", "主机", "丢包率", "发送", "最好(ms)", "平均(ms)", "最差(ms)"
+        );
     }
 
     let mut hops_json = Vec::new();
     let hops = opsctl_net::run_traceroute(
         target_v4,
         max_hops,
+        probes,
         Duration::from_millis(timeout_ms),
         |hop| {
             if json {
                 hops_json.push(hop.clone());
             } else {
-                match (hop.addr, hop.rtt) {
-                    (Some(addr), Some(rtt)) => {
-                        println!(
-                            " {:>2}  {}  {:.1} ms{}",
-                            hop.ttl,
-                            addr,
-                            rtt.as_secs_f64() * 1000.0,
-                            if hop.reached_target {
-                                "  (到达目标)"
-                            } else {
-                                ""
-                            }
-                        );
-                    }
-                    _ => println!(" {:>2}  *  超时", hop.ttl),
-                }
+                let host_label = match (&hop.hostname, hop.addr) {
+                    (Some(name), Some(addr)) => format!("{name} ({addr})"),
+                    (None, Some(addr)) => addr.to_string(),
+                    (_, None) => "???".to_string(),
+                };
+                let fmt_ms = |d: Option<Duration>| match d {
+                    Some(d) => format!("{:.1}", d.as_secs_f64() * 1000.0),
+                    None => "-".to_string(),
+                };
+                let suffix = if hop.reached_target {
+                    "  ← 到达目标"
+                } else {
+                    ""
+                };
+                println!(
+                    "{:>3}  {:<40} {:>6.0}% {:>5} {:>8} {:>8} {:>8}{}",
+                    hop.ttl,
+                    host_label,
+                    hop.loss_pct(),
+                    hop.sent,
+                    fmt_ms(hop.best),
+                    fmt_ms(hop.avg),
+                    fmt_ms(hop.worst),
+                    suffix
+                );
             }
         },
     )?;
@@ -336,12 +376,20 @@ fn handle_traceroute(
                 serde_json::json!({
                     "ttl": h.ttl,
                     "addr": h.addr.map(|a| a.to_string()),
-                    "rtt_ms": h.rtt.map(|d| d.as_secs_f64() * 1000.0),
+                    "hostname": h.hostname,
+                    "sent": h.sent,
+                    "received": h.received,
+                    "loss_pct": h.loss_pct(),
+                    "best_ms": h.best.map(|d| d.as_secs_f64() * 1000.0),
+                    "avg_ms": h.avg.map(|d| d.as_secs_f64() * 1000.0),
+                    "worst_ms": h.worst.map(|d| d.as_secs_f64() * 1000.0),
                     "reached_target": h.reached_target,
                 })
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if !hops.iter().any(|h| h.reached_target) {
+        println!("\n未在 {max_hops} 跳内到达目标，可尝试增大 -m 的值。");
     }
 
     Ok(())

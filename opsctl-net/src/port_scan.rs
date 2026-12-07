@@ -1,6 +1,10 @@
 //! 端口扫描模块：多线程批量扫描目标主机的端口状态，支持被动 Banner 抓取与 JSON 导出。
+//!
+//! TCP/UDP 的状态判定逻辑复用 `port_check` 模块，与单端口检测（`opsctl net port check`）
+//! 保持完全一致的协议判定规则。
 
 use crate::error::NetError;
+use crate::port_check::{PortState, classify_tcp_connect, probe_udp};
 use serde::Serialize;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -117,6 +121,13 @@ pub fn service_name(port: u16) -> Option<&'static str> {
     TOP_PORTS.iter().find(|(p, _)| *p == port).map(|(_, s)| *s)
 }
 
+/// 扫描使用的传输协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanProtocol {
+    Tcp,
+    Udp,
+}
+
 /// 扫描目标规格：单端口 / 端口范围 / 内置常用端口表前 N 个。
 #[derive(Debug, Clone)]
 pub enum PortSpec {
@@ -143,7 +154,8 @@ impl PortSpec {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanResult {
     pub port: u16,
-    pub state: &'static str,
+    pub protocol: &'static str,
+    pub state: PortState,
     pub service: Option<&'static str>,
     pub banner: Option<String>,
 }
@@ -151,15 +163,19 @@ pub struct ScanResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanSummary {
     pub target: String,
+    pub protocol: &'static str,
     pub total: usize,
     pub open_count: usize,
     pub results: Vec<ScanResult>,
 }
 
 /// 多线程端口扫描。`on_progress(done, total)` 在每个端口扫描完成后被调用，
-/// 用于实时展示进度；结果按端口号排序后返回。
+/// 用于实时展示进度；结果按端口号排序后返回。单端口检测（`port check`）
+/// 和批量扫描共享同一套协议判定逻辑（见 `port_check::classify_tcp_connect`
+/// / `port_check::probe_udp`），结果语义完全一致。
 pub fn scan<F>(
     target: IpAddr,
+    protocol: ScanProtocol,
     ports: Vec<u16>,
     threads: usize,
     timeout: Duration,
@@ -196,7 +212,8 @@ where
                     Err(_) => break,
                 };
                 let addr = SocketAddr::new(target, port);
-                if result_tx.send(scan_one(addr, timeout)).is_err() {
+                let result = scan_one(addr, protocol, timeout);
+                if result_tx.send(result).is_err() {
                     break;
                 }
             }
@@ -217,52 +234,78 @@ where
     }
 
     results.sort_by_key(|r| r.port);
-    let open_count = results.iter().filter(|r| r.state == "open").count();
+    let open_count = results
+        .iter()
+        .filter(|r| r.state == PortState::Open)
+        .count();
 
     ScanSummary {
         target: target.to_string(),
+        protocol: match protocol {
+            ScanProtocol::Tcp => "tcp",
+            ScanProtocol::Udp => "udp",
+        },
         total,
         open_count,
         results,
     }
 }
 
-fn scan_one(addr: SocketAddr, timeout: Duration) -> ScanResult {
-    match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(mut stream) => ScanResult {
-            port: addr.port(),
-            state: "open",
-            service: service_name(addr.port()),
-            banner: grab_banner(&mut stream),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => ScanResult {
-            port: addr.port(),
-            state: "closed",
-            service: service_name(addr.port()),
-            banner: None,
-        },
-        Err(_) => ScanResult {
-            port: addr.port(),
-            // 超时/不可达：可能被防火墙过滤，也可能真的没有服务监听。
-            state: "filtered",
-            service: service_name(addr.port()),
-            banner: None,
-        },
+fn scan_one(addr: SocketAddr, protocol: ScanProtocol, timeout: Duration) -> ScanResult {
+    match protocol {
+        ScanProtocol::Tcp => {
+            let outcome = classify_tcp_connect(TcpStream::connect_timeout(&addr, timeout));
+            let (state, stream) = match outcome {
+                Ok((state, stream)) => (state, stream),
+                // IO 错误（非 refused/timeout）在批量扫描中按未知端口处理，
+                // 不中断整批任务；错误详情通过 tracing 记录即可，这里只需结果。
+                Err(_) => (PortState::OpenOrFiltered, None),
+            };
+            let banner = stream.and_then(|mut s| grab_tcp_banner(&mut s));
+            ScanResult {
+                port: addr.port(),
+                protocol: "tcp",
+                state,
+                service: service_name(addr.port()),
+                banner,
+            }
+        }
+        ScanProtocol::Udp => {
+            let (state, data) = match probe_udp(addr, timeout) {
+                Ok(outcome) => outcome,
+                Err(_) => (PortState::OpenOrFiltered, None),
+            };
+            let banner = data.map(|d| format_banner_bytes(&d));
+            ScanResult {
+                port: addr.port(),
+                protocol: "udp",
+                state,
+                service: service_name(addr.port()),
+                banner,
+            }
+        }
     }
 }
 
 /// 被动 Banner 抓取：连接成功后等待对端主动发送的数据（2 秒超时），
 /// 不发送任何探测包。适用于 SSH/FTP/SMTP 等握手即发 banner 的协议；
 /// 对于需要客户端先发请求的协议（如 HTTP）通常拿不到数据，这是预期行为。
-fn grab_banner(stream: &mut TcpStream) -> Option<String> {
+fn grab_tcp_banner(stream: &mut TcpStream) -> Option<String> {
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut buf = [0u8; 256];
     match stream.read(&mut buf) {
-        Ok(n) if n > 0 => {
-            let text = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-            if text.is_empty() { None } else { Some(text) }
-        }
+        Ok(n) if n > 0 => Some(format_banner_bytes(&buf[..n])),
         _ => None,
+    }
+}
+
+/// 把探测响应格式化为可读文本：优先按 UTF-8 展示，不可打印字节落回十六进制。
+fn format_banner_bytes(data: &[u8]) -> String {
+    let text = String::from_utf8_lossy(data).trim().to_string();
+    if !text.is_empty() && text.chars().all(|c| !c.is_control() || c == '\n') {
+        text
+    } else {
+        crate::hexdump::format_hex_dump(data).trim().to_string()
     }
 }
 
@@ -304,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_detects_open_and_closed_ports() {
+    fn scan_detects_open_and_closed_tcp_ports() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let open_port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -321,6 +364,7 @@ mod tests {
         let mut progress_calls = 0;
         let summary = scan(
             target,
+            ScanProtocol::Tcp,
             vec![open_port, closed_port],
             4,
             Duration::from_millis(500),
@@ -328,30 +372,33 @@ mod tests {
         );
 
         assert_eq!(summary.total, 2);
+        assert_eq!(summary.protocol, "tcp");
         assert_eq!(progress_calls, 2);
         let open = summary
             .results
             .iter()
             .find(|r| r.port == open_port)
             .unwrap();
-        assert_eq!(open.state, "open");
+        assert_eq!(open.state, PortState::Open);
         let closed = summary
             .results
             .iter()
             .find(|r| r.port == closed_port)
             .unwrap();
-        assert_eq!(closed.state, "closed");
+        assert_eq!(closed.state, PortState::Closed);
     }
 
     #[test]
     fn exports_json_to_file() {
         let summary = ScanSummary {
             target: "127.0.0.1".into(),
+            protocol: "tcp",
             total: 1,
             open_count: 1,
             results: vec![ScanResult {
                 port: 80,
-                state: "open",
+                protocol: "tcp",
+                state: PortState::Open,
                 service: Some("http"),
                 banner: None,
             }],
@@ -361,6 +408,16 @@ mod tests {
         export_json(&summary, &tmp).unwrap();
         let content = std::fs::read_to_string(&tmp).unwrap();
         assert!(content.contains("\"open_count\": 1"));
+        assert!(content.contains("\"state\": \"open\""));
         std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn format_banner_bytes_falls_back_to_hex_for_binary_data() {
+        let printable = format_banner_bytes(b"SSH-2.0-OpenSSH_9.6\r\n");
+        assert_eq!(printable, "SSH-2.0-OpenSSH_9.6");
+
+        let binary = format_banner_bytes(&[0x00, 0x01, 0xff, 0xfe]);
+        assert!(binary.contains("00 01 ff fe"));
     }
 }

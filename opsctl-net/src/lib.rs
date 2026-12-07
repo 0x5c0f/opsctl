@@ -13,6 +13,8 @@ pub mod traceroute;
 
 pub use error::NetError;
 pub use port_check::{PortCheckResult, PortState, check_tcp, check_udp};
-pub use port_scan::{PortSpec, ScanResult, ScanSummary, export_json as export_scan_json, scan};
+pub use port_scan::{
+    PortSpec, ScanProtocol, ScanResult, ScanSummary, export_json as export_scan_json, scan,
+};
 pub use tcp_ping::{PingAttempt, run as run_tcp_ping};
-pub use traceroute::{TraceHop, run as run_traceroute};
+pub use traceroute::{DEFAULT_PROBES_PER_HOP, TraceHop, run as run_traceroute};
