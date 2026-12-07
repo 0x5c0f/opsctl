@@ -18,5 +18,6 @@ opsctl-cert = { path = "../opsctl-cert" }
 opsctl-core = { path = "../opsctl-core" }
 opsctl-deploy = { path = "../opsctl-deploy" }
 opsctl-dns = { path = "../opsctl-dns" }
+opsctl-net = { path = "../opsctl-net" }
 opsctl-notify = { path = "../opsctl-notify" }
 tracing = "0.1"

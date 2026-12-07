@@ -11,6 +11,7 @@ opsctl/
 ├── opsctl-deploy/   # 部署能力：多项目、锁、ZIP、版本历史、回滚
 ├── opsctl-cert/     # 证书能力：certd API、x509 解析、格式输出
 ├── opsctl-dns/      # DNS 能力：平台适配器、签名、解析记录操作
+├── opsctl-net/      # 网络诊断能力：TCP Ping、端口测试、端口扫描、路由追踪
 ├── opsctl-notify/   # 通知能力：企业微信、钉钉、飞书、Slack
 ├── docs/            # 架构说明
 └── .github/         # CI 与 Release
@@ -23,6 +24,7 @@ opsctl-core                     （叶节点，无内部依赖）
 
 opsctl-deploy ──► opsctl-core
 opsctl-dns    ──► opsctl-core
+opsctl-net    ──► opsctl-core
 opsctl-notify ──► opsctl-core
 opsctl-cert   ──► opsctl-core
              └─► opsctl-notify
@@ -31,6 +33,7 @@ opsctl ──► opsctl-core
        ├─► opsctl-deploy
        ├─► opsctl-cert
        ├─► opsctl-dns
+       ├─► opsctl-net
        └─► opsctl-notify
 ```
 

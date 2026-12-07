@@ -11,6 +11,7 @@
 - **部署管理**：集中式多项目配置、持久化锁、ZIP 扫描、三种部署模式、版本历史与回滚
 - **证书管理**：从 certd 拉取证书、x509 解析、8 种格式输出、过期检查与变更通知
 - **DNS 管理**：集中管理阿里云、腾讯云 DNSPod（国内站）、Cloudflare 的解析记录
+- **网络诊断**：TCP Ping、单端口测试、多线程端口扫描、路由追踪（IPv4）
 - **通知**：企业微信 / 钉钉 / 飞书 / Slack webhook，支持按事件级别发送
 - **单文件交付**：musl 静态编译，可直接放到任意 Linux x86_64 机器运行
 
@@ -67,6 +68,7 @@ opsctl init
 opsctl deploy   部署管理
 opsctl cert     SSL 证书管理
 opsctl dns      多平台 DNS 解析管理
+opsctl net      网络诊断工具
 opsctl init     生成配置模板
 ```
 
@@ -138,6 +140,20 @@ DNS 安全约定：
 - 所有写操作支持 `--dry-run`
 - Cloudflare 不支持记录启停，会返回明确的 `Unsupported`
 
+### 网络诊断
+
+```bash
+opsctl net tcp-ping -H example.com -p 443 [-c 4] [-i 1000] [-t 3000]
+opsctl net port-check -H example.com -p 443 [--udp] [-t 3000]
+opsctl net port-scan -H example.com {-p 80|--range 1-1000|--top 100} [--threads 100] [-t 1000] [--export result.json]
+opsctl net traceroute -H example.com [-m 30] [-t 1000]
+```
+
+- `tcp-ping`：基于 TCP 连接的连通性测试，适用于 ICMP 被禁用的环境；输出每次探测结果与最终的成功率/RTT 统计
+- `port-check`：单端口 TCP/UDP 开放状态检测；UDP 协议本身无法严格区分"开放但静默"与"被过滤"，会返回 `open|filtered`
+- `port-scan`：多线程批量扫描（固定大小线程池，`--threads` 可调），支持单端口 / 端口范围 / 内置常用端口表（`--top N`），开放端口会尝试被动抓取 2 秒内的 Banner；`--export` 导出 JSON
+- `traceroute`：仅支持 IPv4（IPv6 预留后续版本）。基于 ICMP raw socket 实现，**需要 root 权限或 `CAP_NET_RAW`，必须用 `sudo` 运行**，否则会返回明确的权限错误提示
+
 ## 架构
 
 Workspace 结构：
@@ -150,6 +166,7 @@ opsctl/
 ├── opsctl-cert/      # 证书能力
 ├── opsctl-notify/    # 通知能力
 ├── opsctl-dns/       # DNS 平台适配器与操作编排
+├── opsctl-net/       # 网络诊断：TCP Ping、端口测试/扫描、路由追踪
 ├── docs/             # 架构说明与审计记录
 ├── .github/workflows/
 │   ├── ci.yml
@@ -165,6 +182,7 @@ opsctl ──► opsctl-core
   ├──────► opsctl-deploy ──► opsctl-core
   ├──────► opsctl-cert ────► opsctl-core / opsctl-notify
   ├──────► opsctl-dns ─────► opsctl-core
+  ├──────► opsctl-net ─────► opsctl-core
   └──────► opsctl-notify ──► opsctl-core
 ```
 

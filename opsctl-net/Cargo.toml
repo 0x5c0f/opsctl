@@ -1,0 +1,14 @@
+[package]
+name = "opsctl-net"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opsctl-core = { path = "../opsctl-core" }
+socket2 = { version = "0.6", features = ["all"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }

@@ -6,6 +6,7 @@ members = [
     "opsctl-core",
     "opsctl-deploy",
     "opsctl-dns",
+    "opsctl-net",
     "opsctl-notify",
 ]
 

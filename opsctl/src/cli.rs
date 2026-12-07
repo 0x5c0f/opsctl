@@ -47,6 +47,84 @@ pub enum Commands {
         #[arg(long, short)]
         force: bool,
     },
+    /// 网络诊断工具
+    Net {
+        #[command(subcommand)]
+        sub: NetSubcommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NetSubcommands {
+    /// 基于 TCP 的连通性测试（适用于 ICMP 被禁用的环境）
+    TcpPing {
+        /// 目标主机名或 IP
+        #[arg(short = 'H', long)]
+        host: String,
+        /// 目标端口
+        #[arg(short = 'p', long)]
+        port: u16,
+        /// 测试次数
+        #[arg(short = 'c', long, default_value_t = 4)]
+        count: u32,
+        /// 两次探测之间的间隔（毫秒）
+        #[arg(short = 'i', long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// 单次连接超时（毫秒）
+        #[arg(short = 't', long, default_value_t = 3000)]
+        timeout_ms: u64,
+    },
+    /// 路由追踪（仅 IPv4，需要 root/sudo 权限创建 raw socket）
+    Traceroute {
+        /// 目标主机名或 IP
+        #[arg(short = 'H', long)]
+        host: String,
+        /// 最大跳数
+        #[arg(short = 'm', long, default_value_t = 30)]
+        max_hops: u8,
+        /// 单跳超时（毫秒）
+        #[arg(short = 't', long, default_value_t = 1000)]
+        timeout_ms: u64,
+    },
+    /// 单端口连通性测试
+    PortCheck {
+        /// 目标主机名或 IP
+        #[arg(short = 'H', long)]
+        host: String,
+        /// 目标端口
+        #[arg(short = 'p', long)]
+        port: u16,
+        /// 使用 UDP 协议测试（默认 TCP）
+        #[arg(long)]
+        udp: bool,
+        /// 超时时间（毫秒）
+        #[arg(short = 't', long, default_value_t = 3000)]
+        timeout_ms: u64,
+    },
+    /// 批量端口扫描
+    PortScan {
+        /// 目标主机名或 IP
+        #[arg(short = 'H', long)]
+        host: String,
+        /// 扫描单个端口
+        #[arg(short = 'p', long)]
+        port: Option<u16>,
+        /// 扫描端口范围，格式 start-end
+        #[arg(long)]
+        range: Option<String>,
+        /// 扫描内置常用端口表的前 N 个
+        #[arg(long)]
+        top: Option<usize>,
+        /// 并发线程数
+        #[arg(long, default_value_t = 100)]
+        threads: usize,
+        /// 单端口超时（毫秒）
+        #[arg(short = 't', long, default_value_t = 1000)]
+        timeout_ms: u64,
+        /// 导出结果到 JSON 文件
+        #[arg(long)]
+        export: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -540,5 +618,6 @@ pub fn dispatch(
         },
         Commands::Dns { sub } => crate::handlers::dns::handle_dns(global_cfg, sub, cli.json),
         Commands::Init { project, force } => crate::handlers::init::handle_init(*project, *force),
+        Commands::Net { sub } => crate::handlers::net::handle_net(sub, cli.json),
     }
 }
