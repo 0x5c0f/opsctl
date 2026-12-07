@@ -144,15 +144,15 @@ DNS 安全约定：
 
 ```bash
 opsctl net tcp-ping -H example.com -p 443 [-c 4] [-i 1000] [-t 3000]
-opsctl net port-check -H example.com -p 443 [--udp] [-t 3000]
-opsctl net port-scan -H example.com {-p 80|--range 1-1000|--top 100} [--threads 100] [-t 1000] [--export result.json]
-opsctl net traceroute -H example.com [-m 30] [-t 1000]
+opsctl net port check -H example.com -p 443 [--udp] [-t 3000]
+opsctl net port scan -H example.com {-p 80|--range 1-1000|--top 100} [--udp] [--threads 100] [-t 1000] [--export result.json]
+opsctl net traceroute -H example.com [-m 30] [-q 3] [-t 1000]
 ```
 
 - `tcp-ping`：基于 TCP 连接的连通性测试，适用于 ICMP 被禁用的环境；输出每次探测结果与最终的成功率/RTT 统计
-- `port-check`：单端口 TCP/UDP 开放状态检测；UDP 协议本身无法严格区分"开放但静默"与"被过滤"，会返回 `open|filtered`
-- `port-scan`：多线程批量扫描（固定大小线程池，`--threads` 可调），支持单端口 / 端口范围 / 内置常用端口表（`--top N`），开放端口会尝试被动抓取 2 秒内的 Banner；`--export` 导出 JSON
-- `traceroute`：仅支持 IPv4（IPv6 预留后续版本）。基于 ICMP raw socket 实现，**需要 root 权限或 `CAP_NET_RAW`，必须用 `sudo` 运行**，否则会返回明确的权限错误提示
+- `port check`：单端口 TCP/UDP 开放状态检测；UDP 协议本身无法严格区分"开放但静默"与"被过滤"，会返回 `open|filtered`
+- `port scan`：多线程批量扫描（固定大小线程池，`--threads` 可调），支持 TCP 或 UDP（`--udp`）、单端口 / 端口范围 / 内置常用端口表（`--top N`），开放端口会尝试被动抓取 2 秒内的 Banner（二进制数据自动回退为十六进制展示）；`--export` 导出 JSON
+- `traceroute`：仅支持 IPv4（IPv6 预留后续版本）。基于 ICMP raw socket 实现，**需要 root 权限或 `CAP_NET_RAW`，必须用 `sudo` 运行**，否则会返回明确的权限错误提示。每跳默认探测 3 次（`-q/--probes` 可调），以表格形式汇总丢包率与最好/平均/最差延迟，并对每跳地址做反向 DNS 解析（800ms 超时，不会拖慢整体追踪），输出风格类似 `mtr` 的报告模式
 
 ## 架构
 
